@@ -1,21 +1,21 @@
 """
-AI Horde MCP server
+AI Horde MCP server (async job version)
 
-Gives Claude an image generation tool backed by AI Horde (https://aihorde.net).
+Gives Claude image generation backed by AI Horde (https://aihorde.net).
+Generation is split into two tools so no single call waits on the queue
+  start_image  submits a job and returns a job id right away
+  get_image    checks the job and returns links once it's done
 
 Setup
-    pip install "mcp[cli]" httpx
+    pip install "mcp[cli]<2" httpx
     export HORDE_API_KEY=your_key_here   # optional, defaults to anonymous (slow queue)
     python horde_mcp.py
 
-Serves streamable HTTP on port 8000 (override with PORT).
-MCP endpoint is  http(s)://<your-host>/mcp
-Add that URL in Claude as a custom connector. It must be reachable over
-public https, so host it somewhere (Render, Fly, Railway, a VPS) or run it
-locally behind a tunnel like cloudflared.
+Serves streamable HTTP on PORT (default 8000).
+MCP endpoint is  https://<your-host>/mcp
+Health check is  https://<your-host>/health
 """
 
-import asyncio
 import os
 
 import httpx
@@ -26,12 +26,9 @@ HORDE = "https://aihorde.net/api/v2"
 API_KEY = os.environ.get("HORDE_API_KEY", "0000000000")
 HEADERS = {
     "apikey": API_KEY,
-    "Client-Agent": "claude-horde-mcp:1.0:unknown",
+    "Client-Agent": "claude-horde-mcp:1.1:unknown",
     "Content-Type": "application/json",
 }
-
-POLL_EVERY = 5      # seconds between status checks
-MAX_WAIT = 300      # give up after this many seconds
 
 mcp = FastMCP(
     "ai-horde",
@@ -51,7 +48,7 @@ def _snap(n: int) -> int:
 
 
 @mcp.tool()
-async def generate_image(
+async def start_image(
     prompt: str,
     negative_prompt: str = "",
     width: int = 512,
@@ -61,7 +58,10 @@ async def generate_image(
     model: str = "",
     n: int = 1,
 ) -> str:
-    """Generate an image with AI Horde and return download links.
+    """Submit an image job to AI Horde and return a job id immediately.
+
+    After calling this, call get_image with the job id. It may take a
+    minute or several, so check back every 20 to 30 seconds.
 
     Args:
         prompt: What to draw. Be descriptive.
@@ -72,8 +72,6 @@ async def generate_image(
         cfg_scale: Prompt adherence (5 to 10 is sensible).
         model: Optional exact Horde model name. Empty lets the Horde pick.
         n: How many images (1 to 4).
-
-    Links expire after roughly 30 minutes, so open or save them soon.
     """
     full_prompt = f"{prompt} ### {negative_prompt}" if negative_prompt else prompt
 
@@ -97,32 +95,51 @@ async def generate_image(
 
     async with httpx.AsyncClient(timeout=30) as client:
         r = await client.post(f"{HORDE}/generate/async", json=body, headers=HEADERS)
-        if r.status_code >= 400:
-            return f"horde rejected the request ({r.status_code}) {r.text}"
-        job_id = r.json()["id"]
 
-        waited = 0
-        while waited < MAX_WAIT:
-            await asyncio.sleep(POLL_EVERY)
-            waited += POLL_EVERY
-            c = await client.get(f"{HORDE}/generate/check/{job_id}", headers=HEADERS)
-            c.raise_for_status()
-            info = c.json()
-            if info.get("faulted"):
-                return "the horde job faulted, try again or try another model"
-            if info.get("done"):
-                break
-        else:
-            # timed out, cancel so we don't hog the queue
-            await client.delete(f"{HORDE}/generate/status/{job_id}", headers=HEADERS)
-            return f"timed out after {MAX_WAIT}s waiting in the horde queue, try again later"
+    if r.status_code >= 400:
+        return f"horde rejected the request ({r.status_code}) {r.text}"
+
+    job_id = r.json()["id"]
+    return f"job started. job_id {job_id}. call get_image with this id to check progress."
+
+
+@mcp.tool()
+async def get_image(job_id: str) -> str:
+    """Check an AI Horde job and return image links if it's finished.
+
+    If it's still running this returns the queue status, so just call it
+    again a bit later. Links expire after roughly 30 minutes.
+
+    Args:
+        job_id: The id returned by start_image.
+    """
+    async with httpx.AsyncClient(timeout=30) as client:
+        c = await client.get(f"{HORDE}/generate/check/{job_id}", headers=HEADERS)
+        if c.status_code == 404:
+            return "no such job. the id may be wrong or it expired."
+        c.raise_for_status()
+        info = c.json()
+
+        if info.get("faulted"):
+            return "the horde job faulted. try again or pick another model."
+
+        if not info.get("done"):
+            if info.get("is_possible") is False:
+                return "no horde worker can serve this request. try a smaller size or another model."
+            return (
+                "still working. "
+                f"queue position {info.get('queue_position')}, "
+                f"waiting {info.get('waiting')}, processing {info.get('processing')}, "
+                f"finished {info.get('finished')}, "
+                f"estimated wait {info.get('wait_time')}s. check again shortly."
+            )
 
         s = await client.get(f"{HORDE}/generate/status/{job_id}", headers=HEADERS)
         s.raise_for_status()
         gens = s.json().get("generations", [])
 
     if not gens:
-        return "job finished but no images came back"
+        return "job finished but no images came back."
 
     lines = []
     for i, g in enumerate(gens, 1):
