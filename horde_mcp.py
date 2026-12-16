@@ -20,6 +20,7 @@ import os
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from starlette.responses import PlainTextResponse
 
 HORDE = "https://aihorde.net/api/v2"
 API_KEY = os.environ.get("HORDE_API_KEY", "0000000000")
@@ -37,6 +38,11 @@ mcp = FastMCP(
     host="0.0.0.0",
     port=int(os.environ.get("PORT", "8000")),
 )
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health(request):
+    return PlainTextResponse("ok")
 
 
 def _snap(n: int) -> int:
